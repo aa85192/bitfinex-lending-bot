@@ -6,6 +6,9 @@
   "repository": "git@github.com:taichunmin/bitfinex-lending-bot.git",
   "type": "module",
   "version": "0.1.0",
+  "resolutions": {
+    "axios": "^1.23.0"
+  },
   "dependencies": {
     "@taichunmin/bitfinex": "^0.0.12",
     "bitfinex-api-node": "^7.0.0",
