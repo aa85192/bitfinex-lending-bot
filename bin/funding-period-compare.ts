@@ -22,7 +22,14 @@ function bigintAbs (a: bigint): bigint {
   return a < 0n ? -a : a
 }
 
-async function calcPrRate (currency: string, period: number, rank: number): Promise<number | null> {
+interface PeriodResult {
+  period: number
+  rate: number | null
+  volume: number // USD
+  thinVolume: boolean
+}
+
+async function calcPrRate (currency: string, period: number, rank: number): Promise<PeriodResult> {
   const yesterday = dayjs().add(-1, 'day').add(-1, 'second').toDate()
   const candles = await Bitfinex.v2CandlesHist({
     currency,
@@ -51,7 +58,7 @@ async function calcPrRate (currency: string, period: number, rank: number): Prom
     i--
   }
 
-  if (ranges.length === 0) return null
+  if (ranges.length === 0) return { period, rate: null, volume: 0, thinVolume: true }
 
   let [lowestRate, highestRate, totalVolume] = [ranges[0][0], ranges[0][1], 0n]
   for (const [low, high, volume] of ranges) {
@@ -80,12 +87,14 @@ async function calcPrRate (currency: string, period: number, rank: number): Prom
     else ctx.start = ctx.mid + 1n
   }
 
-  return Number(ctx.targetRate) / 1e8
+  return { period, rate: Number(ctx.targetRate) / 1e8, volume: Number(totalVolume) / 1e8, thinVolume: false }
 }
 
 export async function main (): Promise<void> {
   const currency = getenv('INPUT_CURRENCY', 'USD')
   const rank = Number(getenv('INPUT_RANK', '0.8'))
+  // 低於最大成交量 5% 視為量太薄
+  const thinVolumeThreshold = Number(getenv('INPUT_THIN_THRESHOLD', '0.05'))
 
   if ((await Bitfinex.v2PlatformStatus()).status === PlatformStatus.MAINTENANCE) {
     loggers.error('Bitfinex API is in maintenance mode')
@@ -93,26 +102,44 @@ export async function main (): Promise<void> {
   }
 
   const periods = [2, 3, 5, 7, 10, 14, 20, 30, 45, 60, 90, 120]
-  const results: Array<{ period: number, rate: number | null, apr: string }> = []
+  const results: PeriodResult[] = []
 
   for (const period of periods) {
-    const rate = await calcPrRate(currency, period, rank)
-    results.push({
-      period,
-      rate,
-      apr: rate == null ? 'N/A' : `${(rate * 365 * 100).toFixed(2)}%`,
-    })
+    results.push(await calcPrRate(currency, period, rank))
   }
 
-  console.log(`\n${currency} PR${Math.round(rank * 100)} 各天數利率比較 (過去一天成交量)`)
-  console.log('='.repeat(45))
-  console.log('天數  | 利率 (每日)             | APR')
-  console.log('-'.repeat(45))
-  for (const { period, rate, apr } of results) {
-    const rateStr = rate == null ? 'N/A' : rateStringify(rate)
-    console.log(`${String(period).padStart(3)}d  | ${rateStr.padEnd(22)} | ${apr}`)
+  // 以最大成交量為基準，標記量太薄的天數
+  const maxVolume = _.max(results.map(r => r.volume)) ?? 1
+  for (const r of results) {
+    if (r.volume < maxVolume * thinVolumeThreshold) r.thinVolume = true
   }
-  console.log('='.repeat(45))
+
+  const W = 55
+  console.log(`\n${currency} PR${Math.round(rank * 100)} 各天數利率比較 (過去一天)`)
+  console.log('='.repeat(W))
+  console.log('天數  | APR      | 成交量 (USD)     | 備註')
+  console.log('-'.repeat(W))
+  for (const { period, rate, volume, thinVolume } of results) {
+    const aprStr = rate == null ? 'N/A     ' : `${(rate * 365 * 100).toFixed(2)}%`.padEnd(8)
+    const volStr = volume === 0 ? 'N/A' : `${_.round(volume).toLocaleString()}`
+    const note = thinVolume ? ' ⚠ 量太薄' : ''
+    console.log(`${String(period).padStart(3)}d  | ${aprStr} | ${volStr.padStart(15)} |${note}`)
+  }
+  console.log('='.repeat(W))
+  console.log(`※ 低於最大成交量 ${thinVolumeThreshold * 100}% 標記為量太薄，PR80 數字不可靠`)
+
+  // 過濾量太薄後的有效結果
+  const valid = results.filter(r => !r.thinVolume && r.rate != null)
+  if (valid.length > 0) {
+    const rates = _.sortBy(valid.map(r => r.rate!))
+    const q1 = rates[Math.floor(rates.length * 0.25)]
+    const q3 = rates[Math.floor(rates.length * 0.75)]
+    const iqr = q3 - q1
+    const toApr = (r: number) => `${(r * 365 * 100).toFixed(2)}%`
+    console.log(`\n有效天數 APR 分布 (已排序): ${rates.map(toApr).join(' / ')}`)
+    console.log(`IQR 範圍: ${toApr(q1)} ~ ${toApr(q3)}  (IQR = ${toApr(iqr)})`)
+    console.log(`中位數: ${toApr(rates[Math.floor(rates.length * 0.5)])}`)
+  }
 }
 
 class NotMainModuleError extends Error {}
